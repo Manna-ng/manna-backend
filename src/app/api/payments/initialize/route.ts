@@ -58,6 +58,36 @@ function getPaystackSecret() {
   return { secret, mode };
 }
 
+function configuredPaymentReturnUrl(orderId: string): string | undefined {
+  const configured = process.env.MANNA_CUSTOMER_FRONTEND_URL?.trim();
+  if (!configured) {
+    if (process.env.MANNA_APP_ENV === "staging") {
+      throw new Error("Staging payment return URL is not configured");
+    }
+    return undefined; // Existing dashboard callback remains the production fallback.
+  }
+  const origin = new URL(configured);
+  if (origin.protocol !== "https:" || origin.username || origin.password ||
+      origin.pathname !== "/" || origin.search || origin.hash) {
+    throw new Error("MANNA_CUSTOMER_FRONTEND_URL must be an HTTPS origin without a path");
+  }
+  const callback = new URL("/user/payment-return", origin);
+  callback.searchParams.set("order", orderId);
+  return callback.toString();
+}
+
+// V4R2_RETRY_RECONCILIATION_MARKER
+// Accept only Paystack's HTTPS hosted checkout; never redirect customers to
+// a URL supplied by a client or an untrusted API response.
+function safePaystackCheckoutUrl(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  try {
+    const u = new URL(value);
+    return u.protocol === "https:" && u.hostname === "checkout.paystack.com" &&
+      !u.username && !u.password ? u.toString() : null;
+  } catch { return null; }
+}
+
 async function validateDeliveryQuoteBeforePayment(order: OrderForPayment, userId: string) {
   if (!order.deliveryQuoteId) {
     throw new Error("Create a valid Kwik delivery quote before initializing payment");
@@ -164,21 +194,111 @@ export async function POST(req: NextRequest) {
 
     await validateDeliveryQuoteBeforePayment(order, decoded.userId);
 
-    const paymentReference = order.paymentReference ?? makePaymentReference();
-
-    const updated = await prisma.order.update({
-      where: { id: order.id },
-      data: { paymentReference },
-      select: {
-        id: true,
-        orderNumber: true,
-        totalAmountNgn: true,
-        paymentReference: true,
-        userId: true,
-      },
-    });
-
     const { secret, mode } = getPaystackSecret();
+    if (process.env.MANNA_APP_ENV === "staging" && mode !== "test") {
+      throw new Error("Staging must only initialize Paystack TEST payments");
+    }
+
+    // Never initialize the same reference twice. Reconcile a previous attempt
+    // directly with Paystack, then ONLY resume its existing checkout session.
+    // Unknown, failed, abandoned or successful-but-not-yet-webhooked attempts
+    // NEVER cause a fresh charge or an automatic local PAID transition.
+    if (order.paymentReference) {
+      const priorReference = order.paymentReference;
+      let verified: unknown;
+      try {
+        const response = await axios.get(
+          `https://api.paystack.co/transaction/verify/${encodeURIComponent(priorReference)}`,
+          { headers: { Authorization: `Bearer ${secret}` }, timeout: 12000 }
+        );
+        verified = response.data?.data;
+      } catch {
+        return NextResponse.json({
+          ok: false, code: "PAYMENT_RECONCILIATION_REQUIRED",
+          message: "This order has an earlier payment attempt that could not be checked. No new payment was started. Review its order status before trying again.",
+          orderId: order.id,
+        }, { status: 409 });
+      }
+      const transaction = verified as {
+        reference?: unknown; status?: unknown; amount?: unknown;
+        currency?: unknown; domain?: unknown;
+      } | null;
+      if (!transaction || transaction.reference !== priorReference ||
+          transaction.amount !== order.totalAmountNgn * 100 ||
+          transaction.currency !== "NGN" ||
+          (mode === "test" && transaction.domain !== "test")) {
+        return NextResponse.json({
+          ok: false, code: "PAYMENT_RECONCILIATION_REQUIRED",
+          message: "The earlier payment could not be matched safely to this order. No new payment was started.",
+          orderId: order.id,
+        }, { status: 409 });
+      }
+      if (transaction.status === "success") {
+        return NextResponse.json({
+          ok: false, code: "PAYMENT_AWAITING_WEBHOOK",
+          message: "Paystack reports this payment as successful. We are awaiting secure order confirmation; do not pay again.",
+          orderId: order.id,
+        }, { status: 409 });
+      }
+      if (["pending", "ongoing", "processing"].includes(String(transaction.status))) {
+        const saved = await prisma.paymentAttempt.findUnique({
+          where: { reference: priorReference },
+          select: { rawInit: true },
+        });
+        const value = saved?.rawInit;
+        const details = value && typeof value === "object" && !Array.isArray(value)
+          ? value as Record<string, unknown> : null;
+        const url = safePaystackCheckoutUrl(details?.authorizationUrl);
+        if (url) {
+          return NextResponse.json({
+            ok: true,
+            resumed: true,
+            payment: {
+              orderId: order.id,
+              orderNumber: order.orderNumber,
+              amountNgn: order.totalAmountNgn,
+              reference: priorReference,
+              authorizationUrl: url,
+              accessCode: typeof details?.accessCode === "string" ? details.accessCode : null,
+            },
+          });
+        }
+      }
+      return NextResponse.json({
+        ok: false, code: "PAYMENT_RECONCILIATION_REQUIRED",
+        message: "This order already has a payment attempt. Please check its status; we will not start a duplicate charge.",
+        orderId: order.id,
+      }, { status: 409 });
+    }
+
+    // Validate callback configuration BEFORE reserving the order reference.
+    const callbackUrl = configuredPaymentReturnUrl(order.id);
+    // A conditional database claim allows only ONE concurrent initialization.
+    const paymentReference = makePaymentReference();
+    const claim = await prisma.order.updateMany({
+      where: {
+        id: order.id,
+        status: "PENDING_PAYMENT",
+        paymentStatus: "PENDING",
+        paymentReference: null,
+      },
+      data: { paymentReference },
+    });
+    if (claim.count !== 1) {
+      return NextResponse.json({
+        ok: false, code: "PAYMENT_ATTEMPT_IN_PROGRESS",
+        message: "A payment attempt may already be in progress. Check your order status rather than paying again.",
+        orderId: order.id,
+      }, { status: 409 });
+    }
+
+    const updated = {
+      id: order.id,
+      orderNumber: order.orderNumber,
+      totalAmountNgn: order.totalAmountNgn,
+      paymentReference,
+      userId: order.userId,
+    };
 
     const user = updated.userId
       ? await prisma.user.findUnique({
@@ -196,6 +316,7 @@ export async function POST(req: NextRequest) {
         amount: updated.totalAmountNgn * 100,
         email,
         currency: "NGN",
+        ...(callbackUrl ? { callback_url: callbackUrl } : {}),
         metadata: {
           orderId: updated.id,
           orderNumber: updated.orderNumber,
@@ -213,6 +334,27 @@ export async function POST(req: NextRequest) {
     );
 
     const data = paystackRes.data?.data;
+    const checkoutUrl = safePaystackCheckoutUrl(data?.authorization_url);
+    if (!paystackRes.data?.status || !checkoutUrl ||
+        (typeof data?.reference === "string" && data.reference !== paymentReference)) {
+      throw new Error("Paystack checkout initialization requires reconciliation");
+    }
+    // Persist only a minimal checkout-resume record, not card details or keys.
+    // If persistence fails, the order retains its reference and is fail-closed.
+    await prisma.paymentAttempt.create({
+      data: {
+        orderId: updated.id,
+        provider: "PAYSTACK",
+        reference: paymentReference,
+        status: "PENDING",
+        amountNgn: updated.totalAmountNgn,
+        currency: "NGN",
+        rawInit: {
+          authorizationUrl: checkoutUrl,
+          accessCode: typeof data?.access_code === "string" ? data.access_code : null,
+        },
+      },
+    });
 
     return NextResponse.json(
       {

@@ -39,6 +39,7 @@ type OrderItemForPayment = {
 type OrderForPaymentWebhook = {
   id: string;
   paymentStatus: string;
+  totalAmountNgn: number;
   deliveryQuoteId: string | null;
   items: OrderItemForPayment[];
 };
@@ -136,6 +137,7 @@ export async function POST(req: NextRequest) {
         reference?: unknown;
         transfer_code?: unknown;
         amount?: unknown;
+        currency?: unknown;
       };
     };
 
@@ -226,6 +228,21 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // A valid Paystack signature alone is not proof that the amount is correct.
+    // Paystack reports the charged amount in kobo. Reject mismatches before any stock
+    // deduction, order update, vendor preparation or fulfillment.
+    const amountKobo = eventRecord.data?.amount;
+    const currency = eventRecord.data?.currency;
+    if (!Number.isSafeInteger(order.totalAmountNgn) || order.totalAmountNgn <= 0 ||
+        typeof amountKobo !== "number" || !Number.isSafeInteger(amountKobo) ||
+        amountKobo !== order.totalAmountNgn * 100 || currency !== "NGN") {
+      console.error("PAYSTACK_CHARGE_MISMATCH", { orderId: order.id });
+      return NextResponse.json(
+        { ok: false, message: "Charge amount or currency needs reconciliation" },
+        { status: 409 }
+      );
+    }
+
     if (order.paymentStatus === "PAID") {
       if (order.deliveryQuoteId) {
         const vendorOrderResult = await prepareMarketplaceOrderForVendors(order.id);
@@ -258,6 +275,20 @@ export async function POST(req: NextRequest) {
           throw new Error("Charge identity or state changed under lock; reconcile before retry.");
         }
       }
+      // Atomic state claim prevents concurrent signed webhook deliveries from
+      // decrementing stock or fulfilling the same order more than once.
+      const claimed = await tx.order.updateMany({
+        where: {
+          id: order.id,
+          paymentReference: reference,
+          paymentStatus: "PENDING",
+          status: "PENDING_PAYMENT",
+        },
+        data: { paymentStatus: "PAID", status: "PROCESSING", paidAt: new Date() },
+      });
+      if (claimed.count !== 1) {
+        throw new Error("Charge already processed or order requires reconciliation");
+      }
       for (const item of order.items) {
         const variant = item.productVariant;
 
@@ -282,14 +313,7 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      await tx.order.update({
-        where: { id: order.id },
-        data: {
-          paymentStatus: "PAID",
-          status: "PROCESSING",
-          paidAt: new Date(),
-        },
-      });
+      // The atomic claim above already transitioned the paid order.
     });
 
 
