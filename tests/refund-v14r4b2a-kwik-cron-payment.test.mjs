@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-const cron = readFileSync("src/app/api/cron/kwik-sync/route.ts", "utf8");
+const cron = readFileSync("src/app/api/cron/kwik-sync/route.ts", "utf8").replace(/\r\n/g, "\n");
 const legacyPayment = readFileSync("src/app/api/webhooks/payment/route.ts", "utf8");
 const guard = readFileSync("src/lib/marketplace/orderV14ReleaseGuard.ts", "utf8");
 const mainPaystack = readFileSync("src/app/api/webhooks/paystack/route.ts", "utf8");

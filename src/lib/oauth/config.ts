@@ -33,8 +33,34 @@ export function getAppBaseUrl(req: NextRequest) {
   return baseUrl.replace(/\/$/, "");
 }
 
+/**
+ * Customer Google OAuth must use the origin where the browser starts sign-in.
+ * The frontend proxies /api calls to this backend under that same origin.
+ * Other backend URLs and Apple OAuth retain their existing behavior.
+ */
+export function getGoogleCustomerBaseUrl(req: NextRequest) {
+  const configured = process.env.MANNA_CUSTOMER_FRONTEND_URL?.trim();
+  if (!configured) {
+    if (process.env.MANNA_APP_ENV === "staging" || process.env.APP_ENV === "staging") {
+      throw new Error("Staging Google OAuth requires MANNA_CUSTOMER_FRONTEND_URL");
+    }
+    return getAppBaseUrl(req);
+  }
+  let url: URL;
+  try {
+    url = new URL(configured);
+  } catch {
+    throw new Error("MANNA_CUSTOMER_FRONTEND_URL must be a valid HTTPS origin");
+  }
+  if (url.protocol !== "https:" || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("MANNA_CUSTOMER_FRONTEND_URL must be an HTTPS origin without path or credentials");
+  }
+  return url.origin;
+}
+
 export function getGoogleOAuthConfig(req: NextRequest): GoogleOAuthConfig {
-  const baseUrl = getAppBaseUrl(req);
+  const baseUrl = getGoogleCustomerBaseUrl(req);
 
   return {
     clientId: requiredEnv("GOOGLE_OAUTH_CLIENT_ID"),

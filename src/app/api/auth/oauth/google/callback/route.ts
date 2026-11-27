@@ -4,7 +4,7 @@ import {
 } from "next/server";
 
 import {
-  getAppBaseUrl,
+  getGoogleCustomerBaseUrl,
   getGoogleOAuthConfig,
 } from "@/lib/oauth/config";
 
@@ -30,7 +30,7 @@ function appUrl(
 ) {
   return new URL(
     path,
-    `${getAppBaseUrl(req)}/`
+    `${getGoogleCustomerBaseUrl(req)}/`
   );
 }
 
